@@ -67,6 +67,65 @@ export function openSession(s: Session): Session {
 
 export const logPath = (s: Session) => path.join(DIR, `${s.id}.log.jsonl`);
 
+export const actionsPath = (s: Session) => path.join(DIR, `${s.id}.actions.log`);
+
+/**
+ * Append one deterministic, single-line record of a side-effecting tool call
+ * (file edits, shell commands, background jobs, sub-agents, etc.) so compaction
+ * can re-inject ground-truth memory of what this session did without relying on
+ * the model's lossy summary.
+ */
+export function logAction(
+  s: Session,
+  entry: { tool: string; summary: string; status: string; agent?: string },
+): void {
+  fs.mkdirSync(DIR, { recursive: true });
+  const t = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  const who = entry.agent ? `[subagent: ${entry.agent.replace(/\s+/g, " ").trim().slice(0, 40)}] ` : "";
+  const body = entry.summary.replace(/\s+/g, " ").trim().slice(0, 240);
+  fs.appendFileSync(actionsPath(s), `${t} [${entry.status}] ${who}${entry.tool}: ${body}\n`);
+}
+
+/** All recorded side-effecting actions in this session, oldest first. */
+export function readActions(s: Session): string[] {
+  try {
+    return fs.readFileSync(actionsPath(s), "utf8").split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Compact ground-truth ledger of actions taken in this session, formatted for
+ * re-injection after compaction: deduplicated files modified across the entire
+ * session + the most recent side-effecting actions + path to the full log.
+ */
+export function formatActionLedger(s: Session, maxRecent = 40): string {
+  const lines = readActions(s);
+  if (!lines.length) return "";
+  const files = new Map<string, number>();
+  for (const line of lines) {
+    const m = / (?:write_file|edit_file): (.+)$/.exec(line);
+    if (m) files.set(m[1], (files.get(m[1]) ?? 0) + 1);
+  }
+  const out: string[] = [
+    "Actions YOU took earlier in this session (ground-truth harness record — not another agent):",
+  ];
+  if (files.size) {
+    const all = [...files.entries()];
+    const shown = all.slice(0, 60).map(([f, n]) => (n > 1 ? `${f} (${n}x)` : f));
+    if (all.length > 60) shown.push(`… +${all.length - 60} more`);
+    out.push(`Files you modified: ${shown.join(", ")}`);
+  }
+  const recent = lines.slice(-maxRecent).map((l) => "- " + l.replace(/^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})Z /, "$1 "));
+  out.push(
+    lines.length > maxRecent ? `Recent actions (last ${recent.length} of ${lines.length}):` : `Actions (${recent.length}):`,
+    ...recent,
+    `Full session action log: ${actionsPath(s)} (read or grep this file if you are ever unsure whether YOU ran, modified, or started something earlier).`,
+  );
+  return out.join("\n");
+}
+
 /**
  * The full record, one JSON line per event, only ever appended to: every
  * message including the model's thinking, tool calls and results, errors,

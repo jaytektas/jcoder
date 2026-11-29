@@ -13,7 +13,7 @@ import { saveSettings, type Config } from "./config.js";
 import type { Image } from "./images.js";
 import { DROP_DAYS, dropped, PRESETS, resolveAdvisors, type Advisor } from "./advisors.js";
 import { agentPrompt } from "./prompt.js";
-import { log as writeLog, saveSession, storeContent, type Session } from "./session.js";
+import { formatActionLedger, log as writeLog, logAction, saveSession, storeContent, type Session } from "./session.js";
 import { Jobs } from "./jobs.js";
 import { readOnly, schemas, TOOLS, type Approval, type Todo, type ToolContext, type ToolResult } from "./tools.js";
 import { resolveToolName, textToolCalls } from "./recover.js";
@@ -45,6 +45,56 @@ interface Endpoint {
  * servers before the main one, never more than `max` agents in all. When
  * everything is busy, callers wait for a release.
  */
+const BROWSER_READ_ACTIONS = new Set(["screenshot", "text", "html", "tabs", "console", "url", "title", "get", "read"]);
+
+function msgTokens(m: Message): number {
+  let chars = textOf(m.content).length;
+  const images = imageCount(m.content);
+  if (m.role === "assistant" && m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
+  if (m.role === "assistant" && m.reasoning_content) chars += m.reasoning_content.length;
+  return Math.ceil(chars / 3.5) + images * 1024;
+}
+
+/**
+ * Keep the most recent complete exchanges verbatim across compaction so the model
+ * never loses immediate context (or what it just ran mid-turn), while guaranteeing
+ * tool_calls and their tool results stay paired and token usage stays bounded.
+ */
+function sliceTail(messages: Message[], maxTokens: number, maxUnits = 6): { tail: Message[]; startIndex: number } {
+  const units: { start: number; msgs: Message[]; tokens: number }[] = [];
+  for (let i = 1; i < messages.length; ) {
+    const m = messages[i];
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      let j = i + 1;
+      while (j < messages.length && messages[j].role === "tool") j++;
+      const group = messages.slice(i, j);
+      const stripped = group.map((x) =>
+        x.role === "assistant" && x.reasoning_content ? { ...x, reasoning_content: undefined } : x,
+      );
+      units.push({ start: i, msgs: stripped, tokens: stripped.reduce((s, x) => s + msgTokens(x), 0) });
+      i = j;
+    } else if (m.role === "tool") {
+      // Orphaned tool result — skip so we never start a tail on a tool message.
+      i++;
+    } else {
+      const stripped = m.role === "assistant" && m.reasoning_content ? { ...m, reasoning_content: undefined } : m;
+      units.push({ start: i, msgs: [stripped], tokens: msgTokens(stripped) });
+      i++;
+    }
+  }
+  // Never keep every unit — leave at least the oldest unit for compaction to actually shrink history.
+  if (units.length <= 1 || maxTokens <= 0) return { tail: [], startIndex: messages.length };
+  const kept: typeof units = [];
+  let used = 0;
+  for (let u = units.length - 1; u >= 1 && kept.length < maxUnits; u--) {
+    if (used + units[u].tokens > maxTokens) break;
+    kept.unshift(units[u]);
+    used += units[u].tokens;
+  }
+  if (!kept.length) return { tail: [], startIndex: messages.length };
+  return { tail: kept.flatMap((u) => u.msgs), startIndex: kept[0].start };
+}
+
 /** A tool call's one-line summary, as shown when it runs. Paths inside the project read shorter relative to it. */
 export function toolLine(name: string, args: any, cwd: string): string {
   const tool = TOOLS[name];
@@ -725,6 +775,7 @@ export class Agent {
       }
     }
     this.view.result(result.display ?? preview(textOf(result.content), 6), !!result.error, textOf(result.content));
+    this.recordAction(name, tool, args, result);
 
     this.calls++;
     const target = args.path ?? args.command ?? args.url ?? args.pattern;
@@ -759,17 +810,62 @@ export class Agent {
     return a;
   }
 
+  /** Record any side-effecting tool call into the session's generalised action log. */
+  private recordAction(name: string, tool: { writes: boolean }, args: any, result: ToolResult): void {
+    const out = textOf(result.content);
+    if (result.error && /^(?:User declined\.|Read-only mode:)/.test(out)) return;
+    const rel = (p: string) => p.replaceAll(this.session.cwd + "/", "").replaceAll(this.session.cwd, ".");
+    let summary: string | null = null;
+    let status = result.error ? "err" : "ok";
+    if (name === "write_file" || name === "edit_file") {
+      summary = rel(String(args.path ?? ""));
+    } else if (name === "bash") {
+      const cmd = String(args.command ?? "").trim();
+      if (!cmd) return;
+      if (!args.background && readOnly(cmd)) return;
+      summary = cmd;
+      if (args.background) {
+        const bg = /^Started (\S+)/.exec(out);
+        status = bg ? `bg ${bg[1]}` : "bg";
+      } else {
+        const st = /\[(exit \d+|killed [^\]]+|interrupted[^\]]*)\]\s*$/.exec(out);
+        if (st) status = st[1];
+      }
+    } else if (name === "bash_stop") {
+      summary = String(args.id ?? "");
+    } else if (name === "agent") {
+      summary = String(args.description ?? "");
+    } else if (name === "browser") {
+      const act = String(args.action ?? "").toLowerCase();
+      if (!act || BROWSER_READ_ACTIONS.has(act)) return;
+      summary = toolLine(name, args, this.session.cwd);
+    } else if (tool.writes) {
+      summary = toolLine(name, args, this.session.cwd);
+    }
+    if (summary === null) return;
+    const target = this.sub ? this.sub.parent : this.session;
+    logAction(target, { tool: name, summary, status, agent: this.sub?.description });
+  }
+
   /**
    * Replaces the history with a summary. It sends the same tools and history
    * as a normal turn so the server can reuse its cache for all of it.
    */
   async compact(signal: AbortSignal, midTurn: boolean): Promise<void> {
-    const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
+    let lastUserIdx = -1;
+    for (let i = this.messages.length - 1; i >= 1; i--) {
+      if (this.messages[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const lastUser = lastUserIdx >= 0 ? this.messages[lastUserIdx] : undefined;
     const ask =
       "Stop working for a moment. The conversation is about to be cut to save space. " +
-      "Write a summary that lets you carry on without it: the user's goal and requests, " +
+      "Write a first-person summary ('I did ...', 'I edited ...', 'I started ...') that lets you carry on seamlessly: " +
+      "the user's goal and requests, everything YOU already did, changed, ran, or left active in the environment, " +
       "decisions made, files changed and how, the current state (what works, what fails, exact errors), " +
-      "and the next steps. Be specific: paths, function names, commands. About 800 to 1200 words. No tool calls.";
+      "and the next steps. Be specific: paths, commands, function names, identifiers. About 800 to 1200 words. No tool calls.";
     this.view.busy("Compacting: reading", "", 0);
     // Writing: the bar fills towards the length asked for (~1500 tokens) and
     // waits at 95% if the summary runs long.
@@ -789,11 +885,20 @@ export class Agent {
     const summary = reply.content.trim();
     if (!summary) throw new Error("compaction produced no summary");
     const before = this.used;
-    let text = `This conversation was compacted to save space. Summary of it so far:\n\n${summary}`;
+    const maxTail = Math.min(Math.floor(this.contextWindow * 0.15), 16000);
+    const { tail, startIndex } = sliceTail(this.messages, maxTail, 6);
+    const tailHasLastUser = lastUserIdx >= startIndex;
+    let text =
+      "This conversation was compacted to save space. Everything in the summary and action log below was done by YOU earlier in this same session (not by another agent or a separate session).\n\n" +
+      `Summary of your work so far:\n\n${summary}`;
+    const ledger = formatActionLedger(this.sub ? this.sub.parent : this.session);
+    if (ledger) text += `\n\n${ledger}`;
     let images: Part[] = [];
-    if (midTurn && lastUser) {
+    if (midTurn && lastUser && !tailHasLastUser) {
       text += `\n\nThe last thing the user said before the cut, word for word (already part of the summary above, not a new message):\n${textOf(lastUser.content)}\n\nCarry on with the work. Anything the user says from here on comes after this summary, and the newest message is the one to answer.`;
       if (Array.isArray(lastUser.content)) images = lastUser.content.filter((p) => p.type === "image_url");
+    } else if (midTurn && tail.length) {
+      text += "\n\nThe most recent turns follow verbatim below. Carry on with the work.";
     }
     if (this.todos.length)
       text += `\n\nYour to-do list:\n${this.todos.map((t) => `[${t.status === "done" ? "x" : t.status === "in_progress" ? ">" : " "}] ${t.text}`).join("\n")}`;
@@ -802,9 +907,14 @@ export class Agent {
     const running = this.jobs.list().filter((j) => !j.exit);
     if (running.length) text += `\n\nBackground jobs still running:\n${running.map((j) => `${j.id}: ${j.command}`).join("\n")}`;
     const content: Content = images.length ? [{ type: "text", text }, ...images] : text;
-    this.log({ type: "compact", tokensBefore: this.used, summary });
-    this.session.messages = [this.messages[0], { role: "user", content }];
-    if (!midTurn) this.session.messages.push({ role: "assistant", content: "Got it. What next?" });
+    this.log({ type: "compact", tokensBefore: this.used, summary, keptTail: tail.length });
+    const next: Message[] = [this.messages[0], { role: "user", content }];
+    if (tail.length) {
+      if (tail[0].role === "user") next.push({ role: "assistant", content: "Understood — continuing from the compacted context." });
+      next.push(...tail);
+    }
+    if (!midTurn && next[next.length - 1].role !== "assistant") next.push({ role: "assistant", content: "Got it. What next?" });
+    this.session.messages = next;
     this.estimateUsed();
     this.seen.clear();
     this.view.notice(`Compacted: ~${k(before)} → ~${k(this.used)} tokens`);

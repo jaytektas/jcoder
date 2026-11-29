@@ -1,5 +1,21 @@
 # Changes
 
+## 0.6.12
+
+- **Generalised session action log and better compaction recall.** Side-effecting
+  tool calls (`write_file`, `edit_file`, non-read-only or background `bash`,
+  `bash_stop`, `agent`, and mutating `browser` calls, including sub-agent work)
+  are now appended deterministically to `~/.jcoder/sessions/<id>.actions.log`.
+  On compaction, jcoder re-injects a ground-truth ledger (all files modified
+  across the session, the last 40 actions, and the path to the full log), keeps
+  a bounded verbatim tail of recent turns instead of wiping 100% of history,
+  and frames the summary in first person so the model stops mistaking its own
+  earlier work or running processes for another agent's.
+
+- **Browser tool hint.** When `/browser` is off, the system prompt now tells
+  the model it can ask the user to run `/browser on` instead of trying to
+  script Chrome manually.
+
 ## 0.6.11
 
 - **jcoder in Chrome: the model can drive your browser.** A Chrome
