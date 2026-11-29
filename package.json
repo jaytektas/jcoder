@@ -1,6 +1,6 @@
 {
   "name": "jcoder",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "description": "A coding agent for a local OpenAI-compatible LLM server",
   "main": "dist/index.js",
   "scripts": {
