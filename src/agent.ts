@@ -235,6 +235,10 @@ export class Agent {
   goal?: Goal;
   /** Whether the last turn was stopped by the user. */
   private lastStopped = false;
+  /** True while an automatic idle compaction is running (abortable without noise when the user returns). */
+  private idleCompacting = false;
+  /** Prevents idle auto-compaction from firing more than once without new work in between. */
+  private idleCompactDone = false;
   /** How the last goal ended: met, or given up on (out of turns, stuck, or the check failed). */
   goalOutcome?: "met" | "gave up";
 
@@ -277,6 +281,22 @@ export class Agent {
 
   get running(): boolean {
     return this.abort !== undefined;
+  }
+
+  get isIdleCompacting(): boolean {
+    return this.idleCompacting;
+  }
+
+  /** True when this session has uncompacted work sitting at or above idleCompactAt. */
+  get canIdleCompact(): boolean {
+    return (
+      !this.running &&
+      !this.goal &&
+      !this.idleCompactDone &&
+      this.messages.length > 2 &&
+      this.contextWindow > 0 &&
+      this.used >= this.cfg.idleCompactAt * this.contextWindow
+    );
   }
 
   stop(): void {
@@ -529,6 +549,7 @@ export class Agent {
     // Older turns keep their thinking: stripping it changes the prompt right after the system prompt,
     // so the server re-reads the whole conversation (minutes on a long one). Compacting drops it.
     this.turnTokens = 0;
+    this.idleCompactDone = false;
     this.addUser(text, images, goal);
     this.abort = new AbortController();
     const signal = this.abort.signal;
@@ -851,7 +872,7 @@ export class Agent {
    * Replaces the history with a summary. It sends the same tools and history
    * as a normal turn so the server can reuse its cache for all of it.
    */
-  async compact(signal: AbortSignal, midTurn: boolean): Promise<void> {
+  async compact(signal: AbortSignal, midTurn: boolean, idle = false): Promise<void> {
     let lastUserIdx = -1;
     for (let i = this.messages.length - 1; i >= 1; i--) {
       if (this.messages[i].role === "user") {
@@ -917,19 +938,30 @@ export class Agent {
     this.session.messages = next;
     this.estimateUsed();
     this.seen.clear();
-    this.view.notice(`Compacted: ~${k(before)} → ~${k(this.used)} tokens`);
+    this.idleCompactDone = true;
+    this.view.notice(`${idle ? "Idle auto-compacted" : "Compacted"}: ~${k(before)} → ~${k(this.used)} tokens`);
     if (!this.sub) saveSession(this.session);
   }
 
-  /** /compact from the prompt. */
-  async compactNow(): Promise<void> {
+  /** /compact from the prompt, or automatic idle compaction when idle=true. */
+  async compactNow(idle = false): Promise<void> {
     this.abort = new AbortController();
+    this.idleCompacting = idle;
     const signal = this.abort.signal;
     try {
-      await this.compact(signal, false);
+      await this.compact(signal, false, idle);
     } catch (e: any) {
-      this.view.notice(signal.aborted ? "Compaction stopped." : `error: ${e.message}`, signal.aborted ? "warn" : "error");
+      if (idle) {
+        // Stay quiet when aborted by the user returning or when the server is offline (e.g. GPUs switched away).
+        this.idleCompactDone = true;
+        if (!signal.aborted && !/fetch failed|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket|terminated/i.test(String(e?.message ?? ""))) {
+          this.view.notice(`Idle auto-compact skipped: ${e.message}`, "warn");
+        }
+      } else {
+        this.view.notice(signal.aborted ? "Compaction stopped." : `error: ${e.message}`, signal.aborted ? "warn" : "error");
+      }
     } finally {
+      this.idleCompacting = false;
       this.abort = undefined;
     }
   }

@@ -474,6 +474,10 @@ function App(props: Props) {
   const [btw, setBtw] = useState<{ question: string; answer: string; status: string; stop: AbortController } | null>(null);
   const queueRef = useRef(queue);
   queueRef.current = queue;
+  const lastActivityRef = useRef(Date.now());
+  const idleBlockedRef = useRef(false);
+  idleBlockedRef.current = !!(busy || pick || ask || question || btw);
+  const idleCompactRef = useRef<Promise<void> | null>(null);
   const [exitArmed, setExitArmed] = useState(false);
   const [, setTick] = useState(0);
   const rerender = () => setTick((t) => t + 1);
@@ -812,6 +816,7 @@ function App(props: Props) {
       await a.turn(next, [], true);
     }
     setBusy(null);
+    lastActivityRef.current = Date.now();
     rerender();
   };
 
@@ -839,6 +844,32 @@ function App(props: Props) {
     setQueue(rest);
     void run(next);
   }, [queue, busy, pick]);
+
+  // Idle auto-compact: once the session has been untouched for idleCompactMinutes
+  // and context sits at or above idleCompactAt, compact quietly while the server's
+  // KV cache is still warm. Submitting a message or pressing esc aborts it at once.
+  useEffect(() => {
+    const id = setInterval(() => {
+      const mins = cfg.idleCompactMinutes;
+      if (!(mins > 0)) return;
+      const a = agentRef.current;
+      if (idleBlockedRef.current || queueRef.current.length || a.running) {
+        lastActivityRef.current = Date.now();
+        return;
+      }
+      if (!a.canIdleCompact) return;
+      if (Date.now() - lastActivityRef.current < mins * 60_000) return;
+      setBusy({ label: "Idle compacting", detail: "", since: Date.now() });
+      const p = a.compactNow(true).finally(() => {
+        if (idleCompactRef.current === p) idleCompactRef.current = null;
+        setBusy(null);
+        lastActivityRef.current = Date.now();
+        rerender();
+      });
+      idleCompactRef.current = p;
+    }, 10_000);
+    return () => clearInterval(id);
+  }, []);
 
   const choose = (title: string, options: string[]) =>
     new Promise<number | null>((resolve) => setPick({ title, options, resolve }));
@@ -1198,11 +1229,23 @@ function App(props: Props) {
   };
 
   const onSubmit = (text: string) => {
+    lastActivityRef.current = Date.now();
     setExitArmed(false);
     setPinTop(null); // back to the bottom, where the answer will come
     const line = text.trim();
+    const a = agentRef.current;
+    if (a.isIdleCompacting) {
+      // Never block the user on an idle auto-compaction: cancel it immediately and proceed.
+      a.stop();
+      if (line.startsWith("/") && !line.includes("\n")) {
+        void Promise.resolve(idleCompactRef.current).then(() => command(line));
+        return;
+      }
+      setQueue((q) => [...q, line]);
+      return;
+    }
     if (line.startsWith("/") && !line.includes("\n")) {
-      if (agentRef.current.running && !/^\/(btw|thoughts|mode|ctx|log|help|goal)\b/.test(line)) {
+      if (a.running && !/^\/(btw|thoughts|mode|ctx|log|help|goal)\b/.test(line)) {
         notice("Wait for the model to finish, or press esc.", "warn");
         return false;
       }
@@ -1299,6 +1342,7 @@ function App(props: Props) {
   // selects, and letting go copies it.
   const drag = useRef<{ from: Pos; moved: boolean } | null>(null);
   const onMouse = (m: Mouse) => {
+    if (m.kind !== "move") lastActivityRef.current = Date.now();
     if (transcriptOpen) return;
     if (m.kind === "wheel") return scrollBy(m.button * 3);
     const shown = Math.min(viewH, total - top); // rows of conversation on screen
@@ -1363,6 +1407,7 @@ function App(props: Props) {
 
   // App-wide keys. The editor handles typing.
   useInput((input, key) => {
+    lastActivityRef.current = Date.now();
     if (transcriptOpen) return; // it has the keys
     if (key.ctrl && input === "o") return setShowTranscript(true);
     if (appDrawn && key.pageUp) return scrollBy(-Math.max(1, viewH - 2));
@@ -1563,7 +1608,13 @@ function App(props: Props) {
         <Editor
           active={editorActive}
           cwd={cwd}
-          placeholder={a.running ? "type to queue a message · ctrl+s sends it now" : undefined}
+          placeholder={
+            a.isIdleCompacting
+              ? "idle compacting… press enter to send now, or esc to cancel"
+              : a.running
+                ? "type to queue a message · ctrl+s sends it now"
+                : undefined
+          }
           onSubmit={onSubmit}
           onSubmitNow={onSubmitNow}
           onRecall={() => {

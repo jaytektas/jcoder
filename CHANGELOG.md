@@ -1,5 +1,15 @@
 # Changes
 
+## 0.6.13
+
+- **Idle auto-compaction.** When a session sits idle for `idleCompactMinutes`
+  (default `15`; set `0` or `off` via `/setting idleCompactMinutes off` to
+  disable) and context is at or above `idleCompactAt` (default `0.5`, i.e. 50%),
+  jcoder compacts automatically while the server's KV cache is still warm.
+  Any keypress or mouse action resets the timer, it runs at most once per idle
+  period, fails silently if the server is offline, and aborts immediately if
+  you submit a message or press `esc`.
+
 ## 0.6.12
 
 - **Generalised session action log and better compaction recall.** Side-effecting
