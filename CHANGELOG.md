@@ -1,5 +1,21 @@
 # Changes
 
+## 0.6.14
+
+- **Faster, code-first `prompts/system.md` and `prompts/agent.md`.** Tightened
+  the prompt (~550 tokens) with explicit rules to batch parallel `read_file`/
+  `grep`/`glob` calls, never shell out (`cat`/`sed`/`grep`) to inspect code,
+  read source code before live UI/shell probing, make decisive single-pass
+  edits, and own everything in the session action log. On a 3-task local
+  benchmark against Strata (Qwen3.8-Flash-Next), total wall time dropped by
+  41% (bugfix task 2.8× faster), output tokens dropped by 43%, and thinking
+  verbosity dropped by 55% while batching up to 5 parallel reads per turn.
+
+- **Auto-load project `CLAUDE.md` notes.** `src/prompt.ts` now checks
+  `JCODER.md`, `AGENTS.md`, and `CLAUDE.md` in order so project architecture,
+  build/test commands, and inspection tools (like `jf-busctl dump`) are
+  automatically included in the system prompt.
+
 ## 0.6.13
 
 - **Idle auto-compaction.** When a session sits idle for `idleCompactMinutes`

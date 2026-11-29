@@ -15,9 +15,9 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { HOME } from "./config.js";
 
-const NOTES = ["JCODER.md", "AGENTS.md"];
+const NOTES = ["JCODER.md", "AGENTS.md", "CLAUDE.md"];
 
-/** The user's notes: ~/.jcoder/JCODER.md, then the project's JCODER.md or AGENTS.md. */
+/** The user's notes: ~/.jcoder/JCODER.md, then the project's JCODER.md, AGENTS.md or CLAUDE.md. */
 export function notes(cwd: string): { file: string; text: string }[] {
   const out: { file: string; text: string }[] = [];
   const add = (file: string) => {
